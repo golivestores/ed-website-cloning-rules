@@ -218,7 +218,100 @@ Save to memory: tech stack identified, source level achieved (L1-L5), component�
 
 ---
 
-## Phase 0.5: Framework Discussion (mandatory before coding)
+## Phase 0.5: 决策门——镜像 vs 重建（必须在写任何代码之前完成）
+
+**Phase 0 完成后，立即做以下判断，决定走镜像还是重建。默认优先镜像——镜像 = 零原创代码 = 1:1 还原 = 最快交付。**
+
+### 判断流程
+
+```
+curl HTML 是否包含完整 DOM 内容？（不是空壳 <div id="root"></div>）
+├─ YES → 检查 JS/CSS 能否获取？
+│   ├─ 直接 curl 200 → ✅ 镜像方案 A（静态服务器）
+│   ├─ 403 但加 UA/Referer 后 200 → ✅ 镜像方案 A（静态服务器）
+│   ├─ JS 需要透传（React hydration 需要完整 chunk 链） → ✅ 镜像方案 B（反向代理）
+│   └─ 所有方式都 403 且用户也无法提供 → ❌ 进入重建流程
+└─ NO（SPA 空壳） → ❌ 进入重建流程
+```
+
+### 镜像方案 A：curl HTML + 静态服务器（最简单）
+
+**适用条件**：curl HTML 完整 + JS 不做 hydration（Webflow、WordPress、Hugo、纯 HTML 站）
+
+```
+project/
+├── index.html          ← curl HTML
+├── css/style.css       ← curl 或保持 CDN
+├── js/main.js          ← curl
+└── (images 保持 CDN 引用，CORS 允许即可)
+```
+
+启动：`python3 -m http.server 8899` 或 `npx serve .`
+
+### 镜像方案 B：curl HTML + Node.js 反向代理（React/Vue/Nuxt SSR 站）
+
+**适用条件**：curl HTML 完整 + JS 做 hydration（React SSR、Nuxt SSR、SFCC/Mobify 等）
+
+React hydration 是全有或全无——任何 JS chunk 404 就可能清空 DOM。反向代理自动透传所有 JS/CSS/图片请求到原站，**不需要提前发现和下载所有 chunk**。
+
+```
+浏览器 → Node.js proxy (localhost:3000) → 原站
+              ↓
+    本地文件优先：index.html, JS, 字体
+    其余透传：图片、视频、API、动态 chunk
+```
+
+```javascript
+// server.js 核心结构（~50 行）
+// 1. "/" → 返回本地 curl HTML
+// 2. "/mobify/*" 或 "/_next/*" 等本地已有的 JS/字体 → 返回本地文件
+// 3. 其余请求 → https 透传到原站（带 UA + Referer 头）
+```
+
+**关键：代理请求时必须设置 UA 和 Referer 头，否则 CDN 可能 403。**
+
+### ⚠️ CSS-in-JS 不等于"需要重建"
+
+**常见错误判断**：看到 `css-xxxxx` 类名（Emotion/Styled-components/Chakra UI）→ 以为"CSS 是客户端动态生成的，curl 拿不到" → 走重建。
+
+**实际情况**：如果站点使用 SSR（服务端渲染），CSS-in-JS 的输出在服务器上就已经生成，作为 `<style>` 标签嵌入 HTML。curl 拿到的 HTML 里已经包含全部 CSS。
+
+**判断方法**：
+```bash
+# 检查 curl HTML 中有多少 <style> 标签
+grep -c '<style' /tmp/source.html
+# 如果 > 10 个，几乎肯定是 SSR 的 CSS-in-JS 输出，可以镜像
+```
+
+> 来自 Technogym 项目教训：原站用 SFCC + Mobify PWA Kit + Chakra UI（CSS-in-JS），curl HTML 包含 328 个 `<style>` 标签共 205KB CSS。一开始错误判断"CSS-in-JS 需要重建"，实际上反向代理镜像 10 分钟就跑起来了。
+
+### JS 资源获取：403 不要放弃，加 UA 重试
+
+```bash
+# 裸 curl 可能 403（CDN 反爬）
+curl -sI "https://example.com/bundle/main.js"  # → 403
+
+# 加 User-Agent + Referer 通常就能过
+curl -sI -H "User-Agent: Mozilla/5.0 ..." -H "Referer: https://example.com/" \
+  "https://example.com/bundle/main.js"  # → 200
+```
+
+| 尝试顺序 | 方法 |
+|----------|------|
+| 1 | 裸 `curl -sI` |
+| 2 | 加 `User-Agent` 头 |
+| 3 | 加 `User-Agent` + `Referer` 头 |
+| 4 | 让用户从 DevTools Network 保存 |
+
+**只有 1-3 全部失败、且用户也无法提供时，才判定"JS 不可获取"。**
+
+### 镜像不可行时 → 进入重建流程（Phase 0.5b）
+
+---
+
+## Phase 0.5b: Framework Discussion（仅重建时需要）
+
+**只有镜像方案不可行（SPA 空壳、JS 完全无法获取等）时才进入此步骤。**
 
 Analyze the original site's tech stack, then present 2-3 options to the user.
 
@@ -539,40 +632,41 @@ curl -sI "https://cdn.example.com/image.avif" | grep -i 'access-control-allow-or
 - **开发阶段**：CORS 允许就保持 CDN，快速迭代
 - **部署前**：批量下载所有资源到本地 + 替换路径，消除对第三方 CDN 的依赖（原站可能随时更新/下线）
 
-### 3. Next.js 纯镜像：反向代理方案（来自 Hello Bello 项目实战教训）
+### 3. 反向代理镜像方案——适用于所有 SSR + JS hydration 站点（来自 Hello Bello、Technogym 项目实战教训）
 
-**前置条件（三者同时满足才会触发此类问题）：**
-1. **Next.js 框架**（React hydration 是全有或全无——任何 chunk 404 就清空整个 DOM）
-2. **纯 curl 镜像**（不重建为新项目，保留原站 JS 运行）
-3. **CDN Image Proxy URL**（如 Cloudflare Image Resizing，URL 参数用逗号分隔）
+**适用于所有做 JS hydration 的 SSR 框架**：Next.js、SFCC/Mobify PWA Kit、Nuxt.js、Remix 等。核心判断不是"哪个框架"，而是"JS 是否做 hydration"。
 
-**为什么 Webflow/Nuxt 不会碰到：**
-- Webflow：JS（IX3 引擎）不做 hydration，curl HTML 直接能跑
-- Nuxt.js：有 `_payload.json` 降级机制，hydration 失败不会清空 DOM
-- 重建方案（如用 Next.js 重写）：自己控制 Image loader，不会有 CDN URL 冲突
+| 框架 | JS hydration? | 推荐方案 |
+|------|--------------|---------|
+| Webflow / WordPress / Hugo | 否 | 静态服务器即可（方案 A） |
+| Next.js / Remix | 是（chunk 404 = DOM 清空） | 反向代理（方案 B） |
+| SFCC / Mobify PWA Kit | 是 | 反向代理（方案 B） |
+| Nuxt.js | 是（有降级但仍推荐代理） | 反向代理（方案 B） |
 
 **方案：Node.js 反向代理**
 
 ```
-本地 HTML（curl 下载） ←→ Node.js proxy server ←→ 原站（/_next/* 透传）
+浏览器 → localhost:3000 → 本地文件优先，其余透传原站
 ```
 
 ```javascript
-// server.js 核心结构
-const LOCAL_ROUTES = {
-  "/": "index.html",
-  "/collections/xxx": "collections/xxx/index.html",
-  "/products/xxx": "products/xxx/index.html",
-};
-
-// 匹配本地路由 → 返回本地 HTML（带 srcSet 修复）
-// 其余请求 → 透传到原站（JS chunks、CSS、字体等）
+// server.js 核心结构（~50-80 行）
+// 1. "/" 或 "/en-US/" → 返回本地 curl HTML
+// 2. 本地已有的 JS/字体/favicon → 返回本地文件
+// 3. 其余请求 → https.request 透传到原站
+//    关键：设置 UA + Referer 头，删除 CSP/HSTS 安全头
 ```
 
 好处：
 - 所有动态 JS chunk 自动从原站加载，**不需要提前发现和下载**
 - CSS/字体/第三方脚本全部透传，零修改
+- 图片/视频保持 CDN 引用，不占本地空间
 - 新增页面只需 `curl` + 添加一行路由
+
+**来自 Technogym 项目的新增教训：**
+- CDN（CloudFront）对裸 curl 返回 403，加 `User-Agent` 头后返回 200——**403 不等于不可获取**
+- CSS-in-JS（Chakra/Emotion）+ SSR = CSS 已内嵌在 HTML 的 `<style>` 标签中，**不需要单独下载 CSS 文件**
+- 代理时必须删除 `content-security-policy`、`strict-transport-security`、`x-frame-options` 等安全头，否则浏览器会阻止本地加载
 
 ### 4. Cloudflare Image Resizing URL 与 srcSet 冲突（来自 Hello Bello 项目实战教训）
 
